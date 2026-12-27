@@ -119,9 +119,9 @@ int main() {
         else if(metric=="likes") queryOne(c,"SELECT COUNT(*)::text FROM post_likes WHERE post_id=$1",{std::to_string(postId)},count);
         else if(metric=="comments") queryOne(c,"SELECT COUNT(*)::text FROM post_comments WHERE post_id=$1",{std::to_string(postId)},count);
         else queryOne(c,"SELECT COUNT(*)::text FROM post_interactions WHERE post_id=$1 AND action=$2",{std::to_string(postId),action},count);
+        std::string today; queryOne(c,"SELECT CURRENT_DATE::text",{},today);
         PQfinish(c);
         std::ostringstream out;
-        std::string today; queryOne(c,"SELECT CURRENT_DATE::text",{},today);
         out<<"{\"success\":true,\"metric\":\""<<metric<<"\",\"range_start\":\""<<from<<"\",\"range_end\":\""<<today<<"\",\"summary\":{\""<<metric<<"\":"<<(count.empty()?"0":count)<<"},\"graph\":{\"points\":["<<points.str()<<"]}}";
         res.set_content(out.str(),"application/json");cors(res);
     });
