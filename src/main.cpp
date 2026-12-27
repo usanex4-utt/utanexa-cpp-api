@@ -1,26 +1,142 @@
 #include "httplib.h"
+#include <libpq-fe.h>
 #include <cstdlib>
 #include <iostream>
+#include <string>
+#include <vector>
+#include <sstream>
+#include <regex>
+#include <algorithm>
 
+static std::string jsonEscape(const std::string& s) {
+    std::ostringstream o;
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': o << "\\\""; break;
+            case '\\': o << "\\\\"; break;
+            case '\n': o << "\\n"; break;
+            case '\r': o << "\\r"; break;
+            case '\t': o << "\\t"; break;
+            default: if (c < 0x20) { const char* h="0123456789abcdef"; o << "\\u00" << h[c>>4] << h[c&15]; } else o << c;
+        }
+    }
+    return o.str();
+}
+static std::string bearer(const httplib::Request& req) {
+    auto h=req.get_header_value("Authorization");
+    if (h.rfind("Bearer ",0)==0) return h.substr(7);
+    auto c=req.get_header_value("Cookie");
+    const std::string key="usanex_session=";
+    auto p=c.find(key);
+    if(p==std::string::npos) return {};
+    p+=key.size(); auto e=c.find(';',p);
+    return c.substr(p,e==std::string::npos?std::string::npos:e-p);
+}
+static PGconn* connectDb() {
+    const char* env=std::getenv("DATABASE_URL");
+    if(!env || !*env) return nullptr;
+    std::string url(env);
+    const std::string old="postgresql+psycopg://";
+    if(url.rfind(old,0)==0) url="postgresql://"+url.substr(old.size());
+    PGconn* c=PQconnectdb(url.c_str());
+    if(PQstatus(c)!=CONNECTION_OK){ PQfinish(c); return nullptr; }
+    return c;
+}
+static bool queryOne(PGconn* c,const char* sql,const std::vector<std::string>& params,std::string& value) {
+    std::vector<const char*> p; for(auto& x:params)p.push_back(x.c_str());
+    PGresult* r=PQexecParams(c,sql,(int)p.size(),nullptr,p.data(),nullptr,nullptr,0);
+    if(PQresultStatus(r)!=PGRES_TUPLES_OK || PQntuples(r)<1){PQclear(r);return false;}
+    value=PQgetvalue(r,0,0); PQclear(r); return true;
+}
+static bool auth(PGconn* c,const httplib::Request& req,long long& uid) {
+    auto token=bearer(req); if(token.empty()) return false;
+    std::string id;
+    if(!queryOne(c,"SELECT user_id::text FROM user_sessions WHERE session_token=$1 AND is_active=TRUE AND expires_at>NOW() LIMIT 1",{token},id)) return false;
+    try {uid=std::stoll(id); return uid>0;} catch(...) {return false;}
+}
+static void cors(httplib::Response& res) {
+    res.set_header("Access-Control-Allow-Origin","*");
+    res.set_header("Access-Control-Allow-Headers","Authorization, Content-Type");
+    res.set_header("Access-Control-Allow-Methods","GET, POST, OPTIONS");
+}
+static void fail(httplib::Response& res,int status,const std::string& message) {
+    res.status=status; res.set_content("{\"detail\":\""+jsonEscape(message)+"\"}","application/json"); cors(res);
+}
+static bool ownerPost(PGconn* c,long long postId,long long uid,std::string& createdAt) {
+    std::string owner;
+    if(!queryOne(c,"SELECT user_id::text FROM posts WHERE id=$1",{std::to_string(postId)},owner)) return false;
+    if(owner!=std::to_string(uid)) return false;
+    return queryOne(c,"SELECT created_at::date::text FROM posts WHERE id=$1",{std::to_string(postId)},createdAt);
+}
+static std::string metricSql(const std::string& metric) {
+    if(metric=="views") return "SELECT view_date::text, COUNT(*)::text FROM post_views WHERE post_id=$1 AND view_date >= $2::date GROUP BY view_date ORDER BY view_date";
+    if(metric=="likes") return "SELECT created_at::date::text, COUNT(*)::text FROM post_likes WHERE post_id=$1 AND created_at::date >= $2::date GROUP BY created_at::date ORDER BY created_at::date";
+    if(metric=="comments") return "SELECT created_at::date::text, COUNT(*)::text FROM post_comments WHERE post_id=$1 AND created_at::date >= $2::date GROUP BY created_at::date ORDER BY created_at::date";
+    return "SELECT created_at::date::text, COUNT(*)::text FROM post_interactions WHERE post_id=$1 AND action=$3 AND created_at::date >= $2::date GROUP BY created_at::date ORDER BY created_at::date";
+}
 int main() {
     httplib::Server server;
-
-    server.Get("/health", [](const httplib::Request& req,
-                             httplib::Response& res) {
-        res.set_content(
-            R"({"status":"ok","service":"utanexa-cpp-api"})",
-            "application/json"
-        );
+    server.Options(R"(.*)",[](const httplib::Request&,httplib::Response& res){cors(res);res.status=204;});
+    server.Get("/health",[](const httplib::Request&,httplib::Response& res){
+        res.set_content(R"({"status":"ok","service":"utanexa-cpp-api"})","application/json");cors(res);
     });
-
-    int port = 10000;
-    if (const char* env_port = std::getenv("PORT")) {
-        port = std::atoi(env_port);
-    }
-
-    std::cout << "UtaNexa C++ API running on port "
-              << port << std::endl;
-
-    server.listen("0.0.0.0", port);
-    return 0;
+    server.Get(R"(/api/posts/([0-9]+)/analytics)",[](const httplib::Request& req,httplib::Response& res){
+        long long postId=0,uid=0;
+        try{postId=std::stoll(req.matches[1]);}catch(...){fail(res,400,"Invalid post id");return;}
+        PGconn* c=connectDb(); if(!c){fail(res,503,"Analytics database unavailable");return;}
+        if(!auth(c,req,uid)){PQfinish(c);fail(res,401,"Login required");return;}
+        std::string created;
+        if(!ownerPost(c,postId,uid,created)){PQfinish(c);fail(res,404,"Post not found");return;}
+        std::string metric=req.get_param_value("metric");
+        if(metric!="views"&&metric!="likes"&&metric!="share"&&metric!="comments"&&metric!="repost"&&metric!="save"){PQfinish(c);fail(res,400,"Invalid metric");return;}
+        std::string range=req.get_param_value("range");
+        std::string from=created;
+        int days=0;
+        if(range=="7")days=7;else if(range=="30")days=30;else if(range=="90")days=90;
+        if(days>0){
+            std::string candidate;
+            queryOne(c,"SELECT GREATEST($1::date, CURRENT_DATE - ($2::int - 1))::text",{created,std::to_string(days)},candidate);
+            if(!candidate.empty())from=candidate;
+        }
+        std::string action=metric;
+        if(metric=="share")action="share";
+        const char* sql=metricSql(metric).c_str();
+        std::vector<std::string> params={std::to_string(postId),from};
+        if(metric=="share"||metric=="repost"||metric=="save")params.push_back(action);
+        std::vector<const char*> pp;for(auto& x:params)pp.push_back(x.c_str());
+        PGresult* r=PQexecParams(c,sql,(int)pp.size(),nullptr,pp.data(),nullptr,nullptr,0);
+        if(PQresultStatus(r)!=PGRES_TUPLES_OK){PQclear(r);PQfinish(c);fail(res,503,"Could not read analytics");return;}
+        std::ostringstream points; long long total=0; bool first=true;
+        for(int i=0;i<PQntuples(r);++i){
+            std::string date=PQgetvalue(r,i,0), value=PQgetvalue(r,i,1);
+            try{total+=std::stoll(value);}catch(...){}
+            if(!first)points<<",";first=false;
+            points<<"{\"date\":\""<<jsonEscape(date)<<"\",\"value\":"<<value<<"}";
+        }
+        PQclear(r);
+        std::string count;
+        if(metric=="views") queryOne(c,"SELECT COUNT(*)::text FROM post_views WHERE post_id=$1",{std::to_string(postId)},count);
+        else if(metric=="likes") queryOne(c,"SELECT COUNT(*)::text FROM post_likes WHERE post_id=$1",{std::to_string(postId)},count);
+        else if(metric=="comments") queryOne(c,"SELECT COUNT(*)::text FROM post_comments WHERE post_id=$1",{std::to_string(postId)},count);
+        else queryOne(c,"SELECT COUNT(*)::text FROM post_interactions WHERE post_id=$1 AND action=$2",{std::to_string(postId),action},count);
+        PQfinish(c);
+        std::ostringstream out;
+        out<<"{\"success\":true,\"metric\":\""<<metric<<"\",\"range_start\":\""<<from<<"\",\"range_end\":\""<<created<<"\",\"summary\":{\""<<metric<<"\":"<<(count.empty()?"0":count)<<"},\"graph\":{\"points\":["<<points.str()<<"]}}";
+        res.set_content(out.str(),"application/json");cors(res);
+    });
+    server.Post(R"(/api/posts/([0-9]+)/view)",[](const httplib::Request& req,httplib::Response& res){
+        long long postId=0,uid=0;
+        try{postId=std::stoll(req.matches[1]);}catch(...){fail(res,400,"Invalid post id");return;}
+        PGconn* c=connectDb();if(!c){fail(res,503,"Analytics database unavailable");return;}
+        if(!auth(c,req,uid)){PQfinish(c);fail(res,401,"Login required");return;}
+        std::string ignored;
+        if(!queryOne(c,"SELECT id::text FROM posts WHERE id=$1",{std::to_string(postId)},ignored)){PQfinish(c);fail(res,404,"Post not found");return;}
+        PGresult* r=PQexecParams(c,"INSERT INTO post_views(post_id,viewer_id,view_date) VALUES($1,$2,CURRENT_DATE) ON CONFLICT(post_id,viewer_id,view_date) DO NOTHING",2,nullptr,(const char*[]){std::to_string(postId).c_str(),std::to_string(uid).c_str()},nullptr,nullptr,0);
+        if(PQresultStatus(r)!=PGRES_COMMAND_OK){PQclear(r);PQfinish(c);fail(res,503,"Could not record view");return;}
+        bool inserted=std::string(PQcmdTuples(r))=="1";PQclear(r);PQfinish(c);
+        res.set_content(inserted?"{\"success\":true,\"recorded\":true}":"{\"success\":true,\"recorded\":false}","application/json");cors(res);
+    });
+    int port=10000;if(const char* p=std::getenv("PORT"))port=std::atoi(p);
+    std::cout<<"UtaNexa C++ API running on port "<<port<<std::endl;
+    server.listen("0.0.0.0",port);return 0;
 }
