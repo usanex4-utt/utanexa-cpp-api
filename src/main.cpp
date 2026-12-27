@@ -125,6 +125,54 @@ int main() {
         out<<"{\"success\":true,\"metric\":\""<<metric<<"\",\"range_start\":\""<<from<<"\",\"range_end\":\""<<today<<"\",\"summary\":{\""<<metric<<"\":"<<(count.empty()?"0":count)<<"},\"graph\":{\"points\":["<<points.str()<<"]}}";
         res.set_content(out.str(),"application/json");cors(res);
     });
+    server.Get(R"(/api/reels/([0-9]+)/analytics)",[](const httplib::Request& req,httplib::Response& res){
+        long long reelId=0,uid=0;
+        try{reelId=std::stoll(req.matches[1]);}catch(...){fail(res,400,"Invalid reel id");return;}
+        PGconn* c=connectDb(); if(!c){fail(res,503,"Analytics database unavailable");return;}
+        if(!auth(c,req,uid)){PQfinish(c);fail(res,401,"Login required");return;}
+        std::string owner;
+        if(!queryOne(c,"SELECT user_id::text FROM reels WHERE id=$1",{std::to_string(reelId)},owner) || owner!=std::to_string(uid)){
+            PQfinish(c);fail(res,404,"Reel not found");return;
+        }
+        std::string metric=req.get_param_value("metric");
+        if(metric!="views"&&metric!="likes"&&metric!="comments"&&metric!="repost"&&metric!="save"&&metric!="share"){
+            PQfinish(c);fail(res,400,"Invalid metric");return;
+        }
+        std::string created;queryOne(c,"SELECT created_at::date::text FROM reels WHERE id=$1",{std::to_string(reelId)},created);
+        std::string range=req.get_param_value("range");int days=0;
+        if(range=="7")days=7;else if(range=="30")days=30;else if(range=="90")days=90;
+        std::string from=created;
+        if(days>0){std::string candidate;queryOne(c,"SELECT GREATEST($1::date,CURRENT_DATE-($2::int-1))::text",{created,std::to_string(days)},candidate);if(!candidate.empty())from=candidate;}
+        std::string event=metric=="views"?"view":metric=="likes"?"like":metric=="comments"?"comment":metric;
+        std::string sql="SELECT created_at::date::text,COUNT(*)::text FROM reel_interactions WHERE reel_id=$1 AND event_type=$2 AND created_at::date >= $3::date GROUP BY created_at::date ORDER BY created_at::date";
+        std::vector<std::string> params={std::to_string(reelId),event,from};std::vector<const char*> pp;for(auto& x:params)pp.push_back(x.c_str());
+        PGresult* r=PQexecParams(c,sql.c_str(),(int)pp.size(),nullptr,pp.data(),nullptr,nullptr,0);
+        if(PQresultStatus(r)!=PGRES_TUPLES_OK){PQclear(r);PQfinish(c);fail(res,503,"Could not read Reel analytics");return;}
+        std::ostringstream points;bool first=true;
+        for(int i=0;i<PQntuples(r);++i){if(!first)points<<",";first=false;points<<"{\"date\":\""<<jsonEscape(PQgetvalue(r,i,0))<<"\",\"value\":"<<PQgetvalue(r,i,1)<<"}";}
+        PQclear(r);
+        std::string countSql;
+        if(metric=="views")countSql="SELECT COALESCE(views_count,0)::text FROM reels WHERE id=$1";
+        else if(metric=="likes")countSql="SELECT COUNT(*)::text FROM reel_likes WHERE reel_id=$1";
+        else if(metric=="comments")countSql="SELECT COUNT(*)::text FROM reel_comments WHERE reel_id=$1 AND is_deleted=FALSE";
+        else if(metric=="repost")countSql="SELECT COUNT(*)::text FROM reel_reposts WHERE reel_id=$1";
+        else if(metric=="save")countSql="SELECT COALESCE(save_count,0)::text FROM reels WHERE id=$1";
+        else countSql="SELECT COALESCE(share_count,0)::text FROM reels WHERE id=$1";
+        std::string count="0",today;queryOne(c,countSql.c_str(),{std::to_string(reelId)},count);queryOne(c,"SELECT CURRENT_DATE::text",{},today);PQfinish(c);
+        std::ostringstream out;out<<"{\"success\":true,\"metric\":\""<<metric<<"\",\"range_start\":\""<<jsonEscape(from)<<"\",\"range_end\":\""<<today<<"\",\"summary\":{\""<<metric<<"\":"<<(count.empty()?"0":count)<<"},\"graph\":{\"points\":["<<points.str()<<"]}}";
+        res.set_content(out.str(),"application/json");cors(res);
+    });
+    server.Post(R"(/api/reels/([0-9]+)/view)",[](const httplib::Request& req,httplib::Response& res){
+        long long reelId=0,uid=0;try{reelId=std::stoll(req.matches[1]);}catch(...){fail(res,400,"Invalid reel id");return;}
+        PGconn* c=connectDb();if(!c){fail(res,503,"Analytics database unavailable");return;}
+        if(!auth(c,req,uid)){PQfinish(c);fail(res,401,"Login required");return;}
+        std::string owner;if(!queryOne(c,"SELECT user_id::text FROM reels WHERE id=$1",{std::to_string(reelId)},owner)){PQfinish(c);fail(res,404,"Reel not found");return;}
+        std::string reel=std::to_string(reelId),user=std::to_string(uid);
+        const char* p[]={user.c_str(),reel.c_str(),owner.c_str()};
+        PGresult* r=PQexecParams(c,"INSERT INTO reel_interactions(user_id,reel_id,creator_id,event_type,created_at) VALUES($1,$2,$3,'view',NOW())",3,nullptr,p,nullptr,nullptr,0);
+        if(PQresultStatus(r)!=PGRES_COMMAND_OK){PQclear(r);PQfinish(c);fail(res,503,"Could not record Reel view");return;}
+        PQclear(r);PQfinish(c);res.set_content("{\"success\":true,\"recorded\":true}","application/json");cors(res);
+    });
     server.Post(R"(/api/posts/([0-9]+)/view)",[](const httplib::Request& req,httplib::Response& res){
         long long postId=0,uid=0;
         try{postId=std::stoll(req.matches[1]);}catch(...){fail(res,400,"Invalid post id");return;}
