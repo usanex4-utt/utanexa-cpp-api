@@ -104,7 +104,7 @@ int main() {
         std::vector<std::string> params={std::to_string(postId),from};
         if(metric=="share"||metric=="repost"||metric=="save")params.push_back(action);
         std::vector<const char*> pp;for(auto& x:params)pp.push_back(x.c_str());
-        PGresult* r=PQexecParams(c,sql,(int)pp.size(),nullptr,pp.data(),nullptr,nullptr,0);
+        PGresult* r=PQexecParams(c,sql.c_str(),(int)pp.size(),nullptr,pp.data(),nullptr,nullptr,0);
         if(PQresultStatus(r)!=PGRES_TUPLES_OK){PQclear(r);PQfinish(c);fail(res,503,"Could not read analytics");return;}
         std::ostringstream points; long long total=0; bool first=true;
         for(int i=0;i<PQntuples(r);++i){
@@ -121,7 +121,8 @@ int main() {
         else queryOne(c,"SELECT COUNT(*)::text FROM post_interactions WHERE post_id=$1 AND action=$2",{std::to_string(postId),action},count);
         PQfinish(c);
         std::ostringstream out;
-        out<<"{\"success\":true,\"metric\":\""<<metric<<"\",\"range_start\":\""<<from<<"\",\"range_end\":\""<<created<<"\",\"summary\":{\""<<metric<<"\":"<<(count.empty()?"0":count)<<"},\"graph\":{\"points\":["<<points.str()<<"]}}";
+        std::string today; queryOne(c,"SELECT CURRENT_DATE::text",{},today);
+        out<<"{\"success\":true,\"metric\":\""<<metric<<"\",\"range_start\":\""<<from<<"\",\"range_end\":\""<<today<<"\",\"summary\":{\""<<metric<<"\":"<<(count.empty()?"0":count)<<"},\"graph\":{\"points\":["<<points.str()<<"]}}";
         res.set_content(out.str(),"application/json");cors(res);
     });
     server.Post(R"(/api/posts/([0-9]+)/view)",[](const httplib::Request& req,httplib::Response& res){
