@@ -1,0 +1,17 @@
+name: C++ API Build
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, feature/post-analytics-api]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libcpp-httplib-dev libpq-dev pkg-config
+      - name: Compile API
+        run: g++ -std=c++17 -O2 src/main.cpp -o utanexa_cpp_api $(pkg-config --cflags --libs cpp-httplib libpq)
