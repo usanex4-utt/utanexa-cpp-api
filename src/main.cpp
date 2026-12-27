@@ -144,8 +144,15 @@ int main() {
         std::string from=created;
         if(days>0){std::string candidate;queryOne(c,"SELECT GREATEST($1::date,CURRENT_DATE-($2::int-1))::text",{created,std::to_string(days)},candidate);if(!candidate.empty())from=candidate;}
         std::string event=metric=="views"?"view":metric=="likes"?"like":metric=="comments"?"comment":metric;
-        std::string sql="SELECT created_at::date::text,COUNT(*)::text FROM reel_interactions WHERE reel_id=$1 AND event_type=$2 AND created_at::date >= $3::date GROUP BY created_at::date ORDER BY created_at::date";
-        std::vector<std::string> params={std::to_string(reelId),event,from};std::vector<const char*> pp;for(auto& x:params)pp.push_back(x.c_str());
+        std::string sql;
+        std::vector<std::string> params;
+        if(metric=="views") {
+            sql="SELECT created_at::date::text,COUNT(*)::text FROM reel_interactions WHERE reel_id=$1 AND event_type IN ('watch','complete','replay','view') AND created_at::date >= $2::date GROUP BY created_at::date ORDER BY created_at::date";
+            params={std::to_string(reelId),from};
+        } else {
+            sql="SELECT created_at::date::text,COUNT(*)::text FROM reel_interactions WHERE reel_id=$1 AND event_type=$2 AND created_at::date >= $3::date GROUP BY created_at::date ORDER BY created_at::date";
+            params={std::to_string(reelId),event,from};
+        }std::vector<const char*> pp;for(auto& x:params)pp.push_back(x.c_str());
         PGresult* r=PQexecParams(c,sql.c_str(),(int)pp.size(),nullptr,pp.data(),nullptr,nullptr,0);
         if(PQresultStatus(r)!=PGRES_TUPLES_OK){PQclear(r);PQfinish(c);fail(res,503,"Could not read Reel analytics");return;}
         std::ostringstream points;bool first=true;
