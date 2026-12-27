@@ -100,7 +100,7 @@ int main() {
         }
         std::string action=metric;
         if(metric=="share")action="share";
-        const char* sql=metricSql(metric).c_str();
+        std::string sql=metricSql(metric);
         std::vector<std::string> params={std::to_string(postId),from};
         if(metric=="share"||metric=="repost"||metric=="save")params.push_back(action);
         std::vector<const char*> pp;for(auto& x:params)pp.push_back(x.c_str());
@@ -131,7 +131,9 @@ int main() {
         if(!auth(c,req,uid)){PQfinish(c);fail(res,401,"Login required");return;}
         std::string ignored;
         if(!queryOne(c,"SELECT id::text FROM posts WHERE id=$1",{std::to_string(postId)},ignored)){PQfinish(c);fail(res,404,"Post not found");return;}
-        PGresult* r=PQexecParams(c,"INSERT INTO post_views(post_id,viewer_id,view_date) VALUES($1,$2,CURRENT_DATE) ON CONFLICT(post_id,viewer_id,view_date) DO NOTHING",2,nullptr,(const char*[]){std::to_string(postId).c_str(),std::to_string(uid).c_str()},nullptr,nullptr,0);
+        std::string postIdText=std::to_string(postId), userIdText=std::to_string(uid);
+        const char* viewParams[]={postIdText.c_str(),userIdText.c_str()};
+        PGresult* r=PQexecParams(c,"INSERT INTO post_views(post_id,viewer_id,view_date) VALUES($1,$2,CURRENT_DATE) ON CONFLICT(post_id,viewer_id,view_date) DO NOTHING",2,nullptr,viewParams,nullptr,nullptr,0);
         if(PQresultStatus(r)!=PGRES_COMMAND_OK){PQclear(r);PQfinish(c);fail(res,503,"Could not record view");return;}
         bool inserted=std::string(PQcmdTuples(r))=="1";PQclear(r);PQfinish(c);
         res.set_content(inserted?"{\"success\":true,\"recorded\":true}":"{\"success\":true,\"recorded\":false}","application/json");cors(res);
