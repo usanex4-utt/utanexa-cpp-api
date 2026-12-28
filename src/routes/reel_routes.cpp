@@ -104,14 +104,16 @@ void recordView(const httplib::Request& req, httplib::Response& res) {
     const auto owner = reelOwner(*session);
     if (!owner) return http::sendError(res, 404, "Reel not found");
 
-    const db::Result result = db::execute(session->db,
-        "INSERT INTO reel_interactions"
-        "(user_id,reel_id,creator_id,event_type,created_at) "
-        "VALUES($1,$2,$3,'view',NOW())",
-        {session->userId, session->resourceId, *owner});
+    if (req.get_param_value("source") != "feed") {
+        const db::Result result = db::execute(session->db,
+            "INSERT INTO reel_interactions"
+            "(user_id,reel_id,creator_id,event_type,created_at) "
+            "VALUES($1,$2,$3,'view',NOW())",
+            {session->userId, session->resourceId, *owner});
 
-    if (PQresultStatus(result.get()) != PGRES_COMMAND_OK) {
-        return http::sendError(res, 503, "Could not record Reel view");
+        if (PQresultStatus(result.get()) != PGRES_COMMAND_OK) {
+            return http::sendError(res, 503, "Could not record Reel view");
+        }
     }
 
     const db::Result location = db::execute(session->db,
