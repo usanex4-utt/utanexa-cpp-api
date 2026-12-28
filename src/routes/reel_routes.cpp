@@ -114,7 +114,104 @@ void recordView(const httplib::Request& req, httplib::Response& res) {
         return http::sendError(res, 503, "Could not record Reel view");
     }
 
+    const db::Result location = db::execute(session->db,
+        "INSERT INTO reel_view_locations "
+        "(reel_id,viewer_id,district,state,country,first_viewed_at) "
+        "SELECT $1,id,NULLIF(BTRIM(district),''),NULLIF(BTRIM(state),''),"
+        "COALESCE(NULLIF(BTRIM(country),''),'India'),NOW() "
+        "FROM users WHERE id=$2 "
+        "ON CONFLICT (reel_id,viewer_id) DO NOTHING",
+        {session->resourceId, session->userId});
+
+    if (PQresultStatus(location.get()) != PGRES_COMMAND_OK) {
+        return http::sendError(res, 503, "Could not record viewer location");
+    }
+
     http::sendJson(res, R"({"success":true,"recorded":true})");
+}
+
+void recordProfileVisit(const httplib::Request& req, httplib::Response& res) {
+    const auto session = http::openSession(req, res, "Invalid reel id");
+    if (!session) return;
+
+    const auto owner = reelOwner(*session);
+    if (!owner) return http::sendError(res, 404, "Reel not found");
+    if (*owner == session->userId) {
+        return http::sendJson(res, R"({"success":true,"recorded":false})");
+    }
+
+    const db::Result result = db::execute(session->db,
+        "INSERT INTO reel_profile_visits (reel_id,viewer_id,creator_id,created_at) "
+        "VALUES($1,$2,$3,NOW()) ON CONFLICT (reel_id,viewer_id) DO NOTHING",
+        {session->resourceId, session->userId, *owner});
+
+    if (PQresultStatus(result.get()) != PGRES_COMMAND_OK) {
+        return http::sendError(res, 503, "Could not record profile visit");
+    }
+
+    http::sendJson(res, R"({"success":true,"recorded":true})");
+}
+
+void getAudienceAnalytics(const httplib::Request& req, httplib::Response& res) {
+    const auto session = http::openSession(req, res, "Invalid reel id");
+    if (!session) return;
+
+    const auto owner = reelOwner(*session);
+    if (!owner || *owner != session->userId) {
+        return http::sendError(res, 404, "Reel not found");
+    }
+
+    const std::string followers = db::queryOne(session->db,
+        "SELECT COUNT(DISTINCT v.viewer_id)::text "
+        "FROM reel_view_locations v JOIN user_follows f "
+        "ON f.follower_id=v.viewer_id AND f.following_id=$2 "
+        "AND f.created_at>=v.first_viewed_at WHERE v.reel_id=$1",
+        {session->resourceId, *owner}).value_or("0");
+
+    const std::string connections = db::queryOne(session->db,
+        "SELECT COUNT(DISTINCT v.viewer_id)::text "
+        "FROM reel_view_locations v JOIN user_connections c "
+        "ON c.status='connected' AND c.created_at>=v.first_viewed_at "
+        "AND ((c.user_one_id=$2 AND c.user_two_id=v.viewer_id) "
+        "OR (c.user_two_id=$2 AND c.user_one_id=v.viewer_id)) "
+        "WHERE v.reel_id=$1",
+        {session->resourceId, *owner}).value_or("0");
+
+    const std::string visits = db::queryOne(session->db,
+        "SELECT COUNT(DISTINCT viewer_id)::text FROM reel_profile_visits "
+        "WHERE reel_id=$1 AND creator_id=$2",
+        {session->resourceId, *owner}).value_or("0");
+
+    const db::Result rows = db::execute(session->db,
+        "SELECT COALESCE(NULLIF(district,''),'Location unavailable'),"
+        "COALESCE(NULLIF(state,''),'State unavailable'),"
+        "COALESCE(NULLIF(country,''),'Country unavailable'),"
+        "COUNT(DISTINCT viewer_id)::text "
+        "FROM reel_view_locations WHERE reel_id=$1 "
+        "GROUP BY district,state,country ORDER BY COUNT(DISTINCT viewer_id) DESC "
+        "LIMIT 20",
+        {session->resourceId});
+
+    if (PQresultStatus(rows.get()) != PGRES_TUPLES_OK) {
+        return http::sendError(res, 503, "Could not read viewer locations");
+    }
+
+    std::string locations = "[";
+    for (int i = 0; i < PQntuples(rows.get()); ++i) {
+        if (i) locations += ",";
+        locations += "{\"district\":\"" + http::jsonEscape(PQgetvalue(rows.get(), i, 0)) +
+            "\",\"state\":\"" + http::jsonEscape(PQgetvalue(rows.get(), i, 1)) +
+            "\",\"country\":\"" + http::jsonEscape(PQgetvalue(rows.get(), i, 2)) +
+            "\",\"viewers\":" + std::string(PQgetvalue(rows.get(), i, 3)) + "}";
+    }
+    locations += "]";
+
+    const std::string body =
+        "{\"success\":true,\"summary\":{\"followers_gained\":" + followers +
+        ",\"connections_made\":" + connections +
+        ",\"profile_visits\":" + visits +
+        "},\"viewer_locations\":" + locations + "}";
+    http::sendJson(res, body);
 }
 
 } // namespace
@@ -122,6 +219,8 @@ void recordView(const httplib::Request& req, httplib::Response& res) {
 void registerReelRoutes(httplib::Server& server) {
     server.Get(R"(/api/reels/([0-9]+)/analytics)", getAnalytics);
     server.Post(R"(/api/reels/([0-9]+)/view)", recordView);
+    server.Post(R"(/api/reels/([0-9]+)/profile-visit)", recordProfileVisit);
+    server.Get(R"(/api/reels/([0-9]+)/audience)", getAudienceAnalytics);
 }
 
 } // namespace routes
