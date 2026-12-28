@@ -103,6 +103,9 @@ void recordView(const httplib::Request& req, httplib::Response& res) {
 
     const auto owner = reelOwner(*session);
     if (!owner) return http::sendError(res, 404, "Reel not found");
+    if (*owner == session->userId) {
+        return http::sendJson(res, R"({"success":true,"recorded":false})");
+    }
 
     if (req.get_param_value("source") != "feed") {
         const db::Result result = db::execute(session->db,
