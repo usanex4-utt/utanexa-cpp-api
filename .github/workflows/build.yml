@@ -12,6 +12,6 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ libcpp-httplib-dev libpq-dev pkg-config
+          sudo apt-get install -y cmake g++ libcpp-httplib-dev libpq-dev libmaxminddb-dev pkg-config
       - name: Compile API
         run: cmake -S . -B build && cmake --build build --parallel 2

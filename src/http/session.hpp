@@ -23,4 +23,10 @@ std::optional<Session> openSession(
     const std::string& invalidIdMessage
 );
 
+// Same checks for routes that have no resource id in the path.
+std::optional<Session> openUserSession(
+    const httplib::Request& req,
+    httplib::Response& res
+);
+
 } // namespace http

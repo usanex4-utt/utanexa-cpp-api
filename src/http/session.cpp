@@ -78,4 +78,25 @@ std::optional<Session> openSession(
     return Session{std::move(connection), resourceId, *userId};
 }
 
+std::optional<Session> openUserSession(
+    const httplib::Request& req,
+    httplib::Response& res
+) {
+    db::Connection connection = db::connect();
+
+    if (!connection) {
+        sendError(res, 503, "Analytics database unavailable");
+        return std::nullopt;
+    }
+
+    const auto userId = authenticate(connection, req);
+
+    if (!userId) {
+        sendError(res, 401, "Login required");
+        return std::nullopt;
+    }
+
+    return Session{std::move(connection), "", *userId};
+}
+
 } // namespace http
